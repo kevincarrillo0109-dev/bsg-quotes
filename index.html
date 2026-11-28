@@ -225,7 +225,8 @@ function payoutRows(items){return(items||[]).filter(i=>i.subcontractorCost!=null
 function payoutSummary(q){
   const rows=payoutRows(q.items);
   const contractor=rows.reduce((s,i)=>s+(Number(i.subcontractorCost)||0),0);
-  const profit=rows.reduce((s,i)=>s+(Number(i.profitAmount)||0),0);
+  // The client discount comes out of BSG profit; contractor payouts are unchanged.
+  const profit=rows.reduce((s,i)=>s+(Number(i.profitAmount)||0),0)-dsc(q);
   return{contractor,profit,has:rows.length>0};
 }
 
@@ -324,9 +325,30 @@ function getCats(items){
 }
 
 const eItem=()=>({id:Date.now()+Math.random(),productKey:"Add-On Service",itemName:"",desc:"",qty:1,unit:0,total:0,isFlat:false});
-const eQuote=()=>({id:genId(),quoteNumber:genQN(),date:today(),client:"",address:"",deposit:"",items:[eItem()],discount:0,taxEnabled:false,taxAmount:0,status:"Draft",notes:"",editScope:false,customScope:"",custom_scope_enabled:false,custom_scope_sections:[],custom_scope_other:{title:"",bullets:[]},offer_financing:true});
+const eQuote=()=>({id:genId(),quoteNumber:genQN(),date:today(),client:"",address:"",deposit:"",items:[eItem()],discount:0,discount_type:"percent",discount_label:"",taxEnabled:false,taxAmount:0,status:"Draft",notes:"",editScope:false,customScope:"",custom_scope_enabled:false,custom_scope_sections:[],custom_scope_other:{title:"",bullets:[]},offer_financing:true});
 const sub=q=>q.items.reduce((s,i)=>s+(Number(i.total)||0),0);
-const dsc=q=>sub(q)*(Number(q.discount)||0)/100;
+// Discount: q.discount is a percent ("percent", the default for old quotes) or a dollar
+// amount ("amount"). An invalid discount is never applied.
+const discountType=q=>q.discount_type==="amount"?"amount":"percent";
+function discountError(q){
+  const v=Number(q.discount)||0;
+  if(v<0)return"Discount can't be negative.";
+  if(discountType(q)==="percent"&&v>100)return"Percent can't be over 100.";
+  if(discountType(q)==="amount"&&v>sub(q))return`Discount can't be more than the subtotal (${fmt(sub(q))}).`;
+  return"";
+}
+const dsc=q=>{
+  if(discountError(q))return 0;
+  const v=Number(q.discount)||0;
+  return discountType(q)==="amount"?v:sub(q)*v/100;
+};
+// Old quotes have no discount_type/discount_label: load them as percent with an empty label.
+const withDiscountDefaults=q=>({...q,discount_type:discountType(q),discount_label:typeof q.discount_label==="string"?q.discount_label:""});
+// Customer-facing row label, e.g. "Black Friday Discount (10%)".
+const discountLabel=q=>{
+  const base=(typeof q.discount_label==="string"&&q.discount_label.trim())||"Discount";
+  return discountType(q)==="percent"?`${base} (${Number(q.discount)||0}%)`:base;
+};
 const tx=q=>q.taxEnabled?Number(q.taxAmount)||0:0;
 const tot=q=>sub(q)-dsc(q)+tx(q);
 const qtyUnit=cat=>cat==="plaster"?"sq. ft.":cat==="tile"||cat==="coping"?"ln. ft.":"";
@@ -497,7 +519,7 @@ function PrintView({q,onBack}){
               <table style={{fontSize:13,borderCollapse:"collapse",width:"100%",marginBottom:10,color:CHARCOAL}}>
                 <tbody>
                   <tr><td style={{padding:"4px 16px",color:MUTED}}>Subtotal</td><td style={{padding:"4px 16px",textAlign:"right"}}>{fmt(sub(q))}</td></tr>
-                  {Number(q.discount)>0&&<tr><td style={{padding:"4px 16px",color:MUTED}}>Discount ({q.discount}%)</td><td style={{padding:"4px 16px",textAlign:"right",fontWeight:800}}>-{fmt(dsc(q))}</td></tr>}
+                  {dsc(q)>0&&<tr><td style={{padding:"4px 16px",color:MUTED}}>{discountLabel(q)}</td><td style={{padding:"4px 16px",textAlign:"right",fontWeight:800,whiteSpace:"nowrap"}}>−{fmt(dsc(q))}</td></tr>}
                   {q.taxEnabled&&<tr><td style={{padding:"4px 16px",color:MUTED}}>Tax:</td><td style={{padding:"4px 16px",textAlign:"right"}}>{fmt(tx(q))}</td></tr>}
                 </tbody>
               </table>
@@ -573,7 +595,7 @@ function ClientView({qid}){
 
 // ─── Editor ──────────────────────────────────────────────
 function Editor({quote,rates,onSave,onCancel,onDelete,saveStatus,smartAddDefaultOpen}){
-  const[q,setQ]=React.useState(()=>withCustomScopeDefaults(quote));
+  const[q,setQ]=React.useState(()=>withDiscountDefaults(withCustomScopeDefaults(quote)));
   const[showSmartAdd,setShowSmartAdd]=React.useState(!!smartAddDefaultOpen);
   const set=(k,v)=>setQ(p=>({...p,[k]:v}));
   const addSmartItem=item=>setQ(p=>({...p,items:[...p.items,item]}));
@@ -590,6 +612,45 @@ function Editor({quote,rates,onSave,onCancel,onDelete,saveStatus,smartAddDefault
   const setItem=(id,k,v)=>setQ(p=>({...p,items:p.items.map(i=>i.id===id?{...i,[k]:v}:i)}));
   const addItem=()=>setQ(p=>({...p,items:[...p.items,eItem()]}));
   const removeItem=id=>setQ(p=>({...p,items:p.items.filter(i=>i.id!==id)}));
+  // ── Reorder line items. Whole item objects move, so ids/fields never get mixed up.
+  const moveItem=(from,to)=>setQ(p=>{
+    if(from===to||from<0||to<0||from>=p.items.length||to>=p.items.length)return p;
+    const items=[...p.items];
+    const[moved]=items.splice(from,1);
+    items.splice(to,0,moved);
+    return{...p,items};
+  });
+  // Pointer-based drag (works with touch): the handle captures the pointer, and the item
+  // swaps with a neighbor once the pointer crosses that neighbor's midpoint.
+  const[dragId,setDragId]=React.useState(null);
+  const itemRefs=React.useRef({});
+  const onHandleDown=(e,id)=>{
+    if(e.pointerType==="mouse"&&e.button!==0)return;
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragId(id);
+  };
+  const onHandleMove=e=>{
+    if(dragId==null)return;
+    const y=e.clientY;
+    if(y<60)window.scrollBy(0,-12);else if(y>window.innerHeight-60)window.scrollBy(0,12);
+    const ids=q.items.map(i=>i.id);
+    const from=ids.indexOf(dragId);
+    if(from<0)return;
+    let to=from;
+    ids.forEach((id,i)=>{
+      const el=itemRefs.current[id];
+      if(!el||i===from)return;
+      const r=el.getBoundingClientRect(),mid=r.top+r.height/2;
+      if(i<from&&y<mid&&to===from)to=i;
+      if(i>from&&y>mid)to=i;
+    });
+    if(to!==from)moveItem(from,to);
+  };
+  const onHandleUp=e=>{
+    if(e.currentTarget.hasPointerCapture&&e.currentTarget.hasPointerCapture(e.pointerId))e.currentTarget.releasePointerCapture(e.pointerId);
+    setDragId(null);
+  };
   const toggleCustomScope=on=>setQ(p=>{
     const pc=getCats(p.items);
     const quoteHasPool=pc.has("plaster")||pc.has("tile")||pc.has("coping");
@@ -611,6 +672,7 @@ function Editor({quote,rates,onSave,onCancel,onDelete,saveStatus,smartAddDefault
   // With custom scope on, the old free-text "Customize" only applies to the trampoline section.
   const showLegacyCustomize=hasScopeService&&(!q.custom_scope_enabled||hasTrampoline);
   const s=sub(q),d=dsc(q),t=tx(q),total_=tot(q);
+  const discType=discountType(q),discErr=discountError(q);
 
   return(
     <div style={{minHeight:"100vh",background:CHARCOAL,color:IVORY,fontFamily:BODY,padding:"24px 16px"}}>
@@ -646,10 +708,19 @@ function Editor({quote,rates,onSave,onCancel,onDelete,saveStatus,smartAddDefault
             const isTrampoline=cat==="trampoline";
             const isAddon=item.productKey==="Add-On Service";
             return(
-              <div key={item.id} style={{background:CHARCOAL,border:divider,borderRadius:12,padding:12,marginBottom:10}}>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
-                  <div style={eyebrow()}>Item {idx+1}</div>
-                  <button onClick={()=>removeItem(item.id)} aria-label="Remove item" style={{background:"none",border:"none",color:MUTED_DARK,cursor:"pointer",fontSize:20,lineHeight:1}}>×</button>
+              <div key={item.id} ref={el=>{if(el)itemRefs.current[item.id]=el;else delete itemRefs.current[item.id];}} style={{background:CHARCOAL,border:dragId===item.id?`2px solid ${LIME}`:divider,borderRadius:12,padding:dragId===item.id?11:12,marginBottom:10}}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,marginBottom:8}}>
+                  <div style={{display:"flex",alignItems:"center",gap:8}}>
+                    <span role="button" tabIndex={-1} aria-label={`Drag to reorder item ${idx+1}`} title="Drag to reorder"
+                      onPointerDown={e=>onHandleDown(e,item.id)} onPointerMove={onHandleMove} onPointerUp={onHandleUp} onPointerCancel={onHandleUp}
+                      style={{touchAction:"none",userSelect:"none",cursor:dragId===item.id?"grabbing":"grab",color:dragId===item.id?LIME:MUTED_DARK,fontSize:20,lineHeight:1,padding:"6px 8px",margin:"-6px 0 -6px -6px",borderRadius:6}}>⠿</span>
+                    <div style={eyebrow()}>Item {idx+1}</div>
+                  </div>
+                  <div style={{display:"flex",alignItems:"center",gap:4}}>
+                    {idx>0&&<button type="button" onClick={()=>moveItem(idx,idx-1)} aria-label={`Move item ${idx+1} up`} style={{...btn2,...btnSm,padding:"3px 9px"}}>↑</button>}
+                    {idx<q.items.length-1&&<button type="button" onClick={()=>moveItem(idx,idx+1)} aria-label={`Move item ${idx+1} down`} style={{...btn2,...btnSm,padding:"3px 9px"}}>↓</button>}
+                    <button onClick={()=>removeItem(item.id)} aria-label="Remove item" style={{background:"none",border:"none",color:MUTED_DARK,cursor:"pointer",fontSize:20,lineHeight:1,marginLeft:4}}>×</button>
+                  </div>
                 </div>
                 <div style={{marginBottom:8}}>
                   <label style={lbl}>Product / Service</label>
@@ -742,8 +813,25 @@ function Editor({quote,rates,onSave,onCancel,onDelete,saveStatus,smartAddDefault
         {/* Totals */}
         <div style={card}>
           <div style={secTitle}>Totals</div>
-          <div style={{display:"flex",gap:12,marginBottom:10,alignItems:"flex-end"}}>
-            <div style={{flex:1}}><label style={lbl}>Discount (%)</label><input type="number" value={q.discount} onChange={e=>set("discount",e.target.value)} style={inp} min={0} max={100}/></div>
+          <div style={{display:"flex",gap:12,flexWrap:"wrap",alignItems:"flex-end"}}>
+            <div style={{flex:"1 1 200px"}}>
+              <label style={lbl}>{discType==="percent"?"Discount (%)":"Discount ($)"}</label>
+              <div style={{display:"flex",gap:6}}>
+                <div role="group" aria-label="Discount type" style={{display:"flex",gap:4,flexShrink:0}}>
+                  {[["percent","%"],["amount","$"]].map(([k,sym])=>(
+                    <button key={k} type="button" aria-pressed={discType===k} onClick={()=>set("discount_type",k)} style={{...(discType===k?btn():btn2),padding:"7px 12px",minWidth:38}}>{sym}</button>
+                  ))}
+                </div>
+                <input type="number" value={q.discount} onChange={e=>set("discount",e.target.value)} style={{...inp,...(discErr?{borderColor:DANGER}:{})}} min={0} max={discType==="percent"?100:undefined} step={discType==="percent"?"any":"0.01"} aria-invalid={!!discErr}/>
+              </div>
+            </div>
+            <div style={{flex:"1 1 200px"}}>
+              <label style={lbl}>Discount Label</label>
+              <input value={q.discount_label} onChange={e=>set("discount_label",e.target.value)} placeholder="Black Friday Discount" style={inp}/>
+            </div>
+          </div>
+          {discErr&&<div role="alert" style={{color:DANGER,fontSize:12,fontWeight:600,marginTop:6}}>{discErr} The discount won't be applied until this is fixed.</div>}
+          <div style={{display:"flex",gap:12,margin:"12px 0 10px",alignItems:"flex-end"}}>
             <div style={{flex:1,display:"flex",alignItems:"flex-end",gap:8,paddingBottom:2}}>
               <label style={{...lbl,cursor:"pointer",display:"flex",alignItems:"center",gap:6,marginBottom:0}}>
                 <input type="checkbox" checked={q.taxEnabled} onChange={e=>set("taxEnabled",e.target.checked)}/>Apply Tax
@@ -758,13 +846,13 @@ function Editor({quote,rates,onSave,onCancel,onDelete,saveStatus,smartAddDefault
           </div>
           <div style={{background:CHARCOAL,border:divider,borderRadius:12,padding:"14px 16px",display:"flex",flexDirection:"column",gap:6}}>
             <div style={{display:"flex",justifyContent:"space-between",fontSize:13,color:MUTED_DARK}}><span>Subtotal</span><span style={{color:IVORY}}>{fmt(s)}</span></div>
-            {Number(q.discount)>0&&<div style={{display:"flex",justifyContent:"space-between",fontSize:13,color:MUTED_DARK}}><span>Discount ({q.discount}%)</span><span style={{color:IVORY,fontWeight:800}}>-{fmt(d)}</span></div>}
+            {d>0&&<div style={{display:"flex",justifyContent:"space-between",gap:12,fontSize:13,color:MUTED_DARK}}><span>{discountLabel(q)}</span><span style={{color:IVORY,fontWeight:800,whiteSpace:"nowrap"}}>−{fmt(d)}</span></div>}
             {q.taxEnabled&&<div style={{display:"flex",justifyContent:"space-between",fontSize:13,color:MUTED_DARK}}><span>Tax</span><span style={{color:IVORY}}>{fmt(t)}</span></div>}
             <div style={{borderTop:divider,marginTop:4,paddingTop:10,display:"flex",justifyContent:"space-between",alignItems:"center"}}><span style={eyebrow(IVORY)}>Total</span><span style={display(22,LIME)}>{fmt(total_)}</span></div>
           </div>
         </div>
         {/* Payout Breakdown */}
-        <PayoutBreakdown items={q.items}/>
+        <PayoutBreakdown items={q.items} discount={d} discountName={discountLabel(q)}/>
         {/* Notes */}
         <div style={card}>
           <div style={secTitle}>Notes</div>
@@ -791,7 +879,7 @@ function Editor({quote,rates,onSave,onCancel,onDelete,saveStatus,smartAddDefault
 }
 
 // ─── Payout Breakdown (internal only, never rendered in PrintView/ClientView) ──
-function PayoutBreakdown({items}){
+function PayoutBreakdown({items,discount=0,discountName="Discount"}){
   const rows=payoutRows(items);
   if(rows.length===0)return null;
   const bySubcontractor={};
@@ -829,9 +917,15 @@ function PayoutBreakdown({items}){
                 <td style={{padding:"6px 8px",fontWeight:800}}>{fmt(total)}</td><td></td><td></td>
               </tr>
             ))}
+            {discount>0&&(
+              <tr style={{borderTop:divider}}>
+                <td colSpan={3} style={{padding:"6px 8px",color:MUTED_DARK}}>Less client discount ({discountName})</td>
+                <td style={{padding:"6px 8px",fontWeight:800,whiteSpace:"nowrap"}}>−{fmt(discount)}</td><td></td>
+              </tr>
+            )}
             <tr style={{borderTop:divider}}>
               <td colSpan={3} style={{padding:"6px 8px",fontWeight:800,color:LIME}}>Total BSG Profit</td>
-              <td style={{padding:"6px 8px",...display(18,LIME)}}>{fmt(bsgProfit)}</td><td></td>
+              <td style={{padding:"6px 8px",...display(18,LIME)}}>{fmt(bsgProfit-discount)}</td><td></td>
             </tr>
           </tfoot>
         </table>
@@ -1114,7 +1208,7 @@ function App(){
   },[]);
 
   const saveQuote=async(q)=>{setSaveStatus("Saving...");const ok=await dbUpsert(q);if(ok){setQuotes(p=>p.find(x=>x.id===q.id)?p.map(x=>x.id===q.id?q:x):[q,...p]);setSaveStatus("Saved ✓");setTimeout(()=>setSaveStatus(""),2000);setView("dashboard");}else{setSaveStatus("Error — check connection");}};
-  const duplicateQuote=async(q)=>{const duplicate=JSON.parse(JSON.stringify(q));duplicate.id=genId();duplicate.quoteNumber=genQN();duplicate.status="Draft";duplicate.items=duplicate.items.map(i=>({...i,id:Date.now()+Math.random()}));const ok=await dbUpsert(duplicate);if(ok){setQuotes(p=>[duplicate,...p]);setView("dashboard");}};
+  const duplicateQuote=async(q)=>{const duplicate=withDiscountDefaults(JSON.parse(JSON.stringify(q)));duplicate.id=genId();duplicate.quoteNumber=genQN();duplicate.status="Draft";duplicate.items=duplicate.items.map(i=>({...i,id:Date.now()+Math.random()}));const ok=await dbUpsert(duplicate);if(ok){setQuotes(p=>[duplicate,...p]);setView("dashboard");}};
   const deleteQuote=async(id)=>{await dbDelete(id);setQuotes(p=>p.filter(x=>x.id!==id));setView("dashboard");};
   const updateStatus=async(id,status)=>{const u=quotes.map(x=>x.id===id?{...x,status}:x);setQuotes(u);await dbUpsert(u.find(x=>x.id===id));};
   const getLink=q=>`${APP_URL}/?q=${q.id}`;
